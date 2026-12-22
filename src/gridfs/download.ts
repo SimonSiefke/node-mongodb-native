@@ -13,7 +13,7 @@ import type { FindOptions } from '../operations/find';
 import type { ReadPreference } from '../read_preference';
 import type { Sort } from '../sort';
 import { type CSOTTimeoutContext } from '../timeout';
-import type { Callback } from '../utils';
+import { type Callback, squashError } from '../utils';
 import type { GridFSChunk } from './upload';
 
 /** @public */
@@ -102,6 +102,8 @@ export interface GridFSBucketReadStreamPrivate {
   };
   readPreference?: ReadPreference;
   timeoutContext?: CSOTTimeoutContext;
+  /** Set when the stream is destroyed while it has a cursor. */
+  cursorClose?: Promise<void>;
 }
 
 /**
@@ -164,6 +166,14 @@ export class GridFSBucketReadStream extends Readable {
     waitForFile(this, () => doRead(this));
   }
 
+  /** @internal */
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    // The client references the cursor, its buffered chunks and its session until it is closed.
+    this.s.cursorClose = this.s.cursor?.close();
+    this.s.cursorClose?.then(undefined, squashError);
+    callback(error);
+  }
+
   /**
    * Sets the 0-based offset in bytes to start streaming from. Throws
    * an error if this stream has entered flowing mode
@@ -198,8 +208,9 @@ export class GridFSBucketReadStream extends Readable {
   async abort(): Promise<void> {
     this.push(null);
     this.destroy();
-    const remainingTimeMS = this.s.timeoutContext?.getRemainingTimeMSOrThrow();
-    await this.s.cursor?.close({ timeoutMS: remainingTimeMS });
+    this.s.timeoutContext?.getRemainingTimeMSOrThrow();
+    // Closing the cursor again would end its session before the server cursor is killed.
+    await this.s.cursorClose;
   }
 }
 

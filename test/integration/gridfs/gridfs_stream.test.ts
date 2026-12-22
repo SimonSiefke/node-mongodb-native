@@ -1,5 +1,6 @@
 import { once } from 'node:events';
 import * as fs from 'node:fs';
+import { Readable, Writable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { finished, pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
@@ -7,7 +8,14 @@ import { promisify } from 'node:util';
 import { expect } from 'chai';
 import * as sinon from 'sinon';
 
-import { type Db, GridFSBucket, MongoAPIError, type MongoClient, ObjectId } from '../../mongodb';
+import {
+  type Db,
+  GridFSBucket,
+  type GridFSBucketReadStream,
+  MongoAPIError,
+  type MongoClient,
+  ObjectId
+} from '../../mongodb';
 
 describe('GridFS Stream', function () {
   let client: MongoClient;
@@ -320,6 +328,69 @@ describe('GridFS Stream', function () {
 
     await downloadClose;
     expect(downloadStream.s.cursor).to.not.exist;
+  });
+
+  describe('when a download stream is stopped before all chunks were fetched', function () {
+    let monitoredClient: MongoClient;
+    let bucket: GridFSBucket;
+    let id: ObjectId;
+
+    beforeEach(async function () {
+      monitoredClient = this.configuration.newClient({}, { monitorCommands: true });
+      bucket = new GridFSBucket(monitoredClient.db('gridfs_stream_tests'), {
+        bucketName: 'gridfsstopped',
+        chunkSizeBytes: 10
+      });
+      const uploadStream = bucket.openUploadStream('stopped.dat');
+      id = uploadStream.id;
+      // The first batch has at most 101 chunks, so the server keeps the cursor open.
+      await pipeline(Readable.from([Buffer.alloc(5000)]), uploadStream);
+    });
+
+    afterEach(async function () {
+      await monitoredClient.close();
+    });
+
+    const stops: Record<string, (downloadStream: GridFSBucketReadStream) => Promise<unknown>> = {
+      'destroy()': async downloadStream => {
+        await once(downloadStream, 'data');
+        downloadStream.destroy();
+      },
+      'a break in for await': async downloadStream => {
+        for await (const _ of downloadStream) break;
+      },
+      'a failing pipeline destination': async downloadStream => {
+        const failing = new Writable({
+          write: (_chunk, _encoding, callback) => callback(new Error('disconnected'))
+        });
+        const error = await pipeline(downloadStream, failing).catch(error => error);
+        expect(error).to.have.property('message', 'disconnected');
+      },
+      'abort()': async downloadStream => {
+        await once(downloadStream, 'data');
+        await downloadStream.abort();
+      }
+    };
+
+    for (const [name, stop] of Object.entries(stops)) {
+      it(`kills the cursor after ${name}`, async function () {
+        const killed: Promise<unknown> = new Promise(resolve =>
+          monitoredClient.on('commandSucceeded', event => {
+            if (event.commandName === 'killCursors') resolve(event.reply);
+          })
+        );
+
+        const downloadStream = bucket.openDownloadStream(id);
+        const closed = new Promise(resolve => downloadStream.once('close', resolve));
+        await stop(downloadStream);
+        await closed;
+
+        expect(downloadStream.s.cursor).to.have.property('isDead', true);
+        expect(await killed)
+          .to.have.property('cursorsKilled')
+          .with.lengthOf(1);
+      });
+    }
   });
 
   it('find()', async function () {
