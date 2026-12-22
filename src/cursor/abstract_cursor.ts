@@ -439,9 +439,10 @@ export abstract class AbstractCursor<
     const abortListener = addAbortListener(this.signal, function () {
       readable.destroy(this.reason);
     });
-    readable.once('end', () => {
-      abortListener?.[kDispose]();
-    });
+    const removeAbortListener = () => abortListener?.[kDispose]();
+    readable.once('end', removeAbortListener);
+    // 'end' is not emitted when the stream is destroyed before all documents were read.
+    readable.once('close', removeAbortListener);
 
     return readable;
   }
