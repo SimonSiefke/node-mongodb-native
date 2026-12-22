@@ -569,6 +569,31 @@ describe('AbortSignal support', () => {
 
       expect(result).to.be.instanceOf(DOMException);
     });
+
+    it('removes the abort listeners when all documents were read', async () => {
+      const { signal } = new AbortController();
+      const cursorStream = collection.find({}, { signal, batchSize: 1 }).stream();
+      expect(events.getEventListeners(signal, 'abort')).to.not.be.empty;
+
+      const ended = events.once(cursorStream, 'end');
+      cursorStream.resume();
+      await ended;
+
+      expect(events.getEventListeners(signal, 'abort')).to.be.empty;
+    });
+
+    it('removes the abort listeners when the stream is destroyed early', async () => {
+      const { signal } = new AbortController();
+      const cursorStream = collection.find({}, { signal, batchSize: 1 }).stream();
+      expect(events.getEventListeners(signal, 'abort')).to.not.be.empty;
+
+      await events.once(cursorStream, 'data');
+      const closed = events.once(cursorStream, 'close');
+      cursorStream.destroy();
+      await closed;
+
+      expect(events.getEventListeners(signal, 'abort')).to.be.empty;
+    });
   });
 
   describe('cursor $where example', () => {
